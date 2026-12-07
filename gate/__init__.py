@@ -9,6 +9,9 @@ from .approval_gate import (
     ExecutionResult,
     UnapprovedExecutionError,
     ApprovalNotPendingError,
+    ContentHashMismatchError,
+    PreviewLintError,
+    lint_exact_preview,
 )
 
 __all__ = [
@@ -22,4 +25,7 @@ __all__ = [
     "ExecutionResult",
     "UnapprovedExecutionError",
     "ApprovalNotPendingError",
+    "ContentHashMismatchError",
+    "PreviewLintError",
+    "lint_exact_preview",
 ]
