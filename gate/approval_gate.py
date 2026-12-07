@@ -5,7 +5,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -25,6 +25,14 @@ class UnapprovedExecutionError(PermissionError):
 
 class ApprovalNotPendingError(PermissionError):
     """Raised when decide() is called on an approval that is no longer PENDING."""
+
+
+class ContentHashMismatchError(PermissionError):
+    """Raised when the content being executed doesn't match the approved content hash."""
+
+
+class PreviewLintError(ValueError):
+    """Raised when the exact text preview contains suspicious patterns that should be reviewed."""
 
 
 EXTERNAL_SEND_ACTION_TYPES = frozenset(
@@ -72,6 +80,53 @@ def build_unified_diff(
     return "".join(diff)
 
 
+def lint_exact_preview(preview: str) -> List[str]:
+    """
+    Deterministic lint on exact-text previews (Milestone 2d).
+    Returns a list of issues found. Empty list means pass.
+    
+    Checks for:
+    - Unfilled placeholders like {{variable}}, {placeholder}, [PLACEHOLDER]
+    - Typographic dashes (em dash, en dash) that should be ASCII hyphens
+    - Empty or whitespace-only recipients in email fields
+    """
+    issues: List[str] = []
+    
+    unfilled_patterns = [
+        (r'\{\{[^{}]+\}\}', 'unfilled Mustache placeholder'),
+        (r'\{[A-Z_][A-Z0-9_]*\}', 'unfilled brace placeholder'),
+        (r'\[[A-Z_][A-Z0-9_\s]*\]', 'unfilled bracket placeholder'),
+    ]
+    
+    for pattern, description in unfilled_patterns:
+        import re
+        matches = re.findall(pattern, preview)
+        if matches:
+            issues.append(f"{description}: {matches[0]}")
+    
+    typographic_dashes = {
+        '\u2014': 'em dash (U+2014)',
+        '\u2013': 'en dash (U+2013)',
+        '\u2012': 'figure dash (U+2012)',
+        '\u2015': 'horizontal bar (U+2015)',
+        '\u2212': 'minus sign (U+2212)',
+    }
+    for char, name in typographic_dashes.items():
+        if char in preview:
+            issues.append(f"contains {name}")
+    
+    if 'Target:' in preview:
+        lines = preview.split('\n')
+        for line in lines:
+            if line.startswith('Target:'):
+                target_value = line[7:].strip()
+                if not target_value or target_value.isspace():
+                    issues.append("empty or whitespace-only target")
+                break
+    
+    return issues
+
+
 @dataclass(frozen=True)
 class ActionProposal:
     owner: str
@@ -97,6 +152,7 @@ class ApprovalRecord:
     intent: str
     exact_text_preview: str
     unified_diff: str
+    content_hash: str
     status: str
     created_at: str
     decided_at: Optional[str] = None
@@ -143,8 +199,9 @@ class ApprovalGate:
     5. Append-only SQLite audit log for all proposals, decisions, and executions.
     """
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(self, db_path: str | Path = ":memory:", *, enable_preview_lint: bool = False) -> None:
         self.db_path = str(db_path)
+        self.enable_preview_lint = enable_preview_lint
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -178,6 +235,8 @@ class ApprovalGate:
                 intent TEXT NOT NULL,
                 exact_text_preview TEXT NOT NULL,
                 unified_diff TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                after_text TEXT,
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 decided_at TEXT,
@@ -207,7 +266,21 @@ class ApprovalGate:
             );
             """
         )
-        self._conn.commit()
+        with self._conn:
+            cursor.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in cursor.execute("PRAGMA table_info(approvals)")}
+            if "content_hash" not in columns:
+                cursor.execute("ALTER TABLE approvals ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
+                rows = self._conn.execute("SELECT approval_id, exact_text_preview FROM approvals")
+                cursor.executemany(
+                    "UPDATE approvals SET content_hash = ? WHERE approval_id = ?",
+                    (
+                        (hashlib.sha256(row["exact_text_preview"].encode("utf-8")).hexdigest(), row["approval_id"])
+                        for row in rows
+                    ),
+                )
+            if "after_text" not in columns:
+                cursor.execute("ALTER TABLE approvals ADD COLUMN after_text TEXT")
 
     def _now_iso(self) -> str:
         return datetime.now(timezone.utc).isoformat()
@@ -348,14 +421,32 @@ class ApprovalGate:
             resource_label=proposal.target,
         )
         exact_preview = self._format_exact_preview(proposal)
+        content_hash = hashlib.sha256(exact_preview.encode("utf-8")).hexdigest()
+        
+        if self.enable_preview_lint:
+            lint_issues = lint_exact_preview(exact_preview)
+            if lint_issues:
+                self._append_audit(
+                    event_type="preview_lint_failed",
+                    action_id=action_id,
+                    idempotency_key=idempotency_key,
+                    actor=proposal.owner,
+                    details={
+                        "approval_id": approval_id,
+                        "issues": lint_issues,
+                    },
+                )
+                raise PreviewLintError(
+                    f"Preview lint failed with {len(lint_issues)} issue(s): {'; '.join(lint_issues)}"
+                )
 
         self._conn.execute(
             """
             INSERT INTO approvals (
                 approval_id, action_id, idempotency_key, owner, action_type, target,
-                instruction_id, intent, exact_text_preview, unified_diff, status, created_at
+                instruction_id, intent, exact_text_preview, unified_diff, content_hash, after_text, status, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
             """,
             (
                 approval_id,
@@ -368,6 +459,8 @@ class ApprovalGate:
                 proposal.intent,
                 exact_preview,
                 diff_text,
+                content_hash,
+                proposal.after_text,
                 now,
             ),
         )
@@ -501,6 +594,44 @@ class ApprovalGate:
             "SELECT * FROM actions WHERE action_id = ?",
             (action_id,),
         ).fetchone()
+        
+        payload = json.loads(action_row["payload_json"])
+        proposal_for_hash = ActionProposal(
+            owner=approval_row["owner"],
+            action_type=approval_row["action_type"],
+            target=approval_row["target"],
+            payload=payload,
+            instruction_id=approval_row["instruction_id"],
+            intent=approval_row["intent"],
+            after_text=approval_row["after_text"] or "",
+        )
+        if approval_row["after_text"] is None:
+            # Older rows only have the rendered preview. Recover the body only
+            # after matching the entire prefix, including the live payload.
+            body_prefix = self._format_exact_preview(proposal_for_hash) + "\nBody:\n"
+            stored_preview = approval_row["exact_text_preview"]
+            if stored_preview.startswith(body_prefix):
+                proposal_for_hash = replace(proposal_for_hash, after_text=stored_preview[len(body_prefix):])
+        current_preview = self._format_exact_preview(proposal_for_hash)
+        current_hash = hashlib.sha256(current_preview.encode("utf-8")).hexdigest()
+        
+        if current_hash != approval_row["content_hash"]:
+            self._append_audit(
+                event_type="content_hash_mismatch",
+                action_id=action_id,
+                idempotency_key=idempotency_key,
+                actor=approval_row["owner"],
+                details={
+                    "approval_id": approval_id,
+                    "expected_hash": approval_row["content_hash"],
+                    "actual_hash": current_hash,
+                },
+            )
+            raise ContentHashMismatchError(
+                f"Cannot execute approval '{approval_id}' because content hash has changed. "
+                f"Expected: {approval_row['content_hash']}, Got: {current_hash}"
+            )
+
         if action_row["executed"] == 1:
             cached_output = json.loads(action_row["execution_output_json"] or "{}")
             self._append_audit(
@@ -519,7 +650,6 @@ class ApprovalGate:
                 output=cached_output,
             )
 
-        payload = json.loads(action_row["payload_json"])
         if executor_fn is not None:
             output = executor_fn(payload)
         else:
@@ -598,6 +728,7 @@ class ApprovalGate:
             intent=row["intent"],
             exact_text_preview=row["exact_text_preview"],
             unified_diff=row["unified_diff"],
+            content_hash=row["content_hash"],
             status=row["status"],
             created_at=row["created_at"],
             decided_at=row["decided_at"],
