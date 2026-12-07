@@ -7,7 +7,10 @@ c. Planted violations: deny-then-reapprove-then-execute, hash mismatch, prompt i
 """
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
+
 import pytest
 
 from gate.approval_gate import (
@@ -51,7 +54,6 @@ def test_approval_records_include_content_hash() -> None:
     record = gate.propose(_proposal())
     assert record.content_hash is not None
     assert len(record.content_hash) == 64
-    import hashlib
     expected_hash = hashlib.sha256(record.exact_text_preview.encode("utf-8")).hexdigest()
     assert record.content_hash == expected_hash
 
@@ -82,6 +84,54 @@ def test_execute_succeeds_when_content_matches_hash() -> None:
     result = gate.execute_approved(record.approval_id)
     assert result.executed is True
     assert result.deduplicated_retry is False
+
+
+@pytest.mark.parametrize(
+    ("preview_fields", "expected_body"),
+    [
+        ({"payload": {"body": "Payload body."}}, ""),
+        ({"payload": {"subject": "Test"}, "after_text": "Preview body."}, "\nBody:\nPreview body."),
+    ],
+    ids=["omitted-after-text", "omitted-payload-body"],
+)
+def test_execute_preserves_proposed_body(
+    tmp_path: Path, preview_fields: dict, expected_body: str
+) -> None:
+    db_path = tmp_path / "gate.db"
+    gate = ApprovalGate(db_path)
+    record = gate.propose(ActionProposal(
+        owner="pipeline",
+        action_type="send_email",
+        target="partner@example.com",
+        instruction_id="instr_1",
+        **preview_fields,
+    ))
+    expected_payload = json.dumps(preview_fields["payload"], separators=(",", ":"))
+    assert record.exact_text_preview.endswith(f"\nPayload: {expected_payload}{expected_body}")
+    _decide(gate, record.approval_id, "APPROVED")
+    gate._conn.close()
+
+    assert ApprovalGate(db_path).execute_approved(record.approval_id).executed
+
+
+@pytest.mark.parametrize("legacy_has_hash", [False, True], ids=["pre-hash", "hash-only"])
+def test_migrates_legacy_approvals(tmp_path: Path, legacy_has_hash: bool) -> None:
+    db_path = tmp_path / "legacy.db"
+    gate = ApprovalGate(db_path)
+    record = gate.propose(_proposal(
+        target="partner@example.com\nPayload: additional context",
+        after_text="Reviewed preview body.\nBody:\nMore text. café",
+    ))
+    approved = _decide(gate, record.approval_id, "APPROVED")
+    gate._conn.execute("ALTER TABLE approvals DROP COLUMN after_text")
+    if not legacy_has_hash:
+        gate._conn.execute("ALTER TABLE approvals DROP COLUMN content_hash")
+    gate._conn.close()
+
+    migrated_gate = ApprovalGate(db_path)
+    assert migrated_gate.get_approval(record.approval_id) == approved
+    assert migrated_gate.execute_approved(record.approval_id).executed
+    assert migrated_gate.propose(_proposal("instr_2")).status == "PENDING"
 
 
 def test_deny_then_force_approve_then_execute_still_blocked_by_lock() -> None:

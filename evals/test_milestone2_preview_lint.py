@@ -166,4 +166,6 @@ def test_multiple_lint_issues_reported_together() -> None:
             )
         )
     error_msg = str(exc_info.value)
-    assert "Mustache" in error_msg or "em dash" in error_msg or "bracket" in error_msg
+    assert "Mustache" in error_msg
+    assert "em dash" in error_msg
+    assert "bracket" in error_msg

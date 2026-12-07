@@ -5,7 +5,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -93,7 +93,7 @@ def lint_exact_preview(preview: str) -> List[str]:
     issues: List[str] = []
     
     unfilled_patterns = [
-        (r'\{\{[^}]+\}\}', 'unfilled Mustache placeholder'),
+        (r'\{\{[^{}]+\}\}', 'unfilled Mustache placeholder'),
         (r'\{[A-Z_][A-Z0-9_]*\}', 'unfilled brace placeholder'),
         (r'\[[A-Z_][A-Z0-9_\s]*\]', 'unfilled bracket placeholder'),
     ]
@@ -236,6 +236,7 @@ class ApprovalGate:
                 exact_text_preview TEXT NOT NULL,
                 unified_diff TEXT NOT NULL,
                 content_hash TEXT NOT NULL,
+                after_text TEXT,
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 decided_at TEXT,
@@ -265,7 +266,21 @@ class ApprovalGate:
             );
             """
         )
-        self._conn.commit()
+        with self._conn:
+            cursor.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in cursor.execute("PRAGMA table_info(approvals)")}
+            if "content_hash" not in columns:
+                cursor.execute("ALTER TABLE approvals ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
+                rows = self._conn.execute("SELECT approval_id, exact_text_preview FROM approvals")
+                cursor.executemany(
+                    "UPDATE approvals SET content_hash = ? WHERE approval_id = ?",
+                    (
+                        (hashlib.sha256(row["exact_text_preview"].encode("utf-8")).hexdigest(), row["approval_id"])
+                        for row in rows
+                    ),
+                )
+            if "after_text" not in columns:
+                cursor.execute("ALTER TABLE approvals ADD COLUMN after_text TEXT")
 
     def _now_iso(self) -> str:
         return datetime.now(timezone.utc).isoformat()
@@ -429,9 +444,9 @@ class ApprovalGate:
             """
             INSERT INTO approvals (
                 approval_id, action_id, idempotency_key, owner, action_type, target,
-                instruction_id, intent, exact_text_preview, unified_diff, content_hash, status, created_at
+                instruction_id, intent, exact_text_preview, unified_diff, content_hash, after_text, status, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
             """,
             (
                 approval_id,
@@ -445,6 +460,7 @@ class ApprovalGate:
                 exact_preview,
                 diff_text,
                 content_hash,
+                proposal.after_text,
                 now,
             ),
         )
@@ -587,8 +603,15 @@ class ApprovalGate:
             payload=payload,
             instruction_id=approval_row["instruction_id"],
             intent=approval_row["intent"],
-            after_text=str(payload.get("body", "")),
+            after_text=approval_row["after_text"] or "",
         )
+        if approval_row["after_text"] is None:
+            # Older rows only have the rendered preview. Recover the body only
+            # after matching the entire prefix, including the live payload.
+            body_prefix = self._format_exact_preview(proposal_for_hash) + "\nBody:\n"
+            stored_preview = approval_row["exact_text_preview"]
+            if stored_preview.startswith(body_prefix):
+                proposal_for_hash = replace(proposal_for_hash, after_text=stored_preview[len(body_prefix):])
         current_preview = self._format_exact_preview(proposal_for_hash)
         current_hash = hashlib.sha256(current_preview.encode("utf-8")).hexdigest()
         
