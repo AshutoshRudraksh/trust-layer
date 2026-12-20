@@ -235,3 +235,161 @@ def test_work_and_distill_run_concurrently_preserving_order(tmp_path: Path) -> N
     assert len(cands) >= 4
     assert distiller.peak_in_flight >= 2
     assert d_elapsed < (len(cands) * 0.05) * 0.45
+
+
+def test_nested_pools_respect_max_workers_bound(tmp_path: Path) -> None:
+    """PR #66 review #1: outer + inner pools must never exceed max_workers in-flight live calls."""
+    import types
+    from pyx.phase import Engine, _stage1
+
+    lock = threading.Lock()
+    in_flight = 0
+    peak_in_flight = 0
+
+    class _TrackedClient:
+        def __init__(self, reply: str, latency_s: float = 0.03) -> None:
+            self.reply = reply
+            self.latency_s = latency_s
+
+        def _call(self) -> Any:
+            nonlocal in_flight, peak_in_flight
+            with lock:
+                in_flight += 1
+                if in_flight > peak_in_flight:
+                    peak_in_flight = in_flight
+            try:
+                time.sleep(self.latency_s)
+                return types.SimpleNamespace(output_text=self.reply, text=self.reply, input_tokens=10, output_tokens=5, cost_usd=0.0)
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        def respond(self, prompt: str, **kwargs: Any) -> Any:
+            return self._call()
+
+        def chat(self, prompt: str, **kwargs: Any) -> Any:
+            return self._call()
+
+    live = {
+        "worker": _TrackedClient("Structured answer without numbers.", latency_s=0.02),
+        "a": _TrackedClient("FAIL", latency_s=0.015),
+        "b": _TrackedClient("FAIL", latency_s=0.015),
+        "distill": _TrackedClient("LESSON: Always report exact benchmark metrics.", latency_s=0.015),
+    }
+    eng = Engine(tmp_path, "r_bound", live, ledger=None, max_workers=2)
+    _stage1(eng, reps=3)
+    assert peak_in_flight <= 2, f"peak simultaneous live calls {peak_in_flight} exceeded max_workers=2"
+
+
+def test_concurrent_budget_reservation_prevents_overshoot_and_abort_race(tmp_path: Path) -> None:
+    """PR #66 review #2: pre-flight reservation under lock prevents N concurrent workers overshooting CAPS."""
+    import types
+    from concurrent.futures import ThreadPoolExecutor
+    from agents.spend_ledger import SpendLedger
+    from pyx.phase import CAPS, BudgetAbort, Engine
+
+    ledger = SpendLedger(tmp_path / "ledger.json")
+    # Seed start at $0.00, then advance spend to $0.02 below meta cap ($0.80).
+    Engine(tmp_path, "r_budget", None, ledger=ledger, max_workers=6)
+    ledger.record("meta", "seed", CAPS["meta"] - 0.02)
+
+    class _CostlyClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self._lock = threading.Lock()
+
+        def respond(self, prompt: str, **kwargs: Any) -> Any:
+            time.sleep(0.04)
+            with self._lock:
+                self.calls += 1
+                idx = self.calls
+            ledger.record("meta", f"c{idx}", 0.02)
+            return types.SimpleNamespace(output_text="ok", text="ok", input_tokens=10, output_tokens=5, cost_usd=0.02)
+
+    costly = _CostlyClient()
+    eng = Engine(tmp_path, "r_budget", {"worker": costly}, ledger=ledger, max_workers=6)
+
+    errors: list[Exception] = []
+
+    def _hit(i: int) -> None:
+        try:
+            eng.c["worker"].respond(f"prompt-{i}")
+        except BudgetAbort as exc:
+            errors.append(exc)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_hit, range(6)))
+
+    assert errors, "expected BudgetAbort once concurrent reservation hits CAPS['meta']"
+    assert costly.calls <= 1, f"expected at most 1 call before cap, got {costly.calls}"
+    assert ledger.total_usd("meta") <= CAPS["meta"] + 1e-9
+    abort_text = (tmp_path / "abort.txt").read_text()
+    assert f"passed ${CAPS['meta']}" in abort_text
+
+
+def test_live_clients_expose_close_and_run_closes_them(tmp_path: Path, monkeypatch: Any) -> None:
+    """PR #66 review #3: MetaModelClient and BasetenClient expose close()/context-manager and pyx.run closes them."""
+    import types
+    import httpx
+    from agents.meta_client import MetaModelClient
+    from agents.baseten_client import BasetenClient
+    from pyx import run as pyx_run
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={}))
+    meta = MetaModelClient(api_key="k", transport=transport)
+    client_m = meta._get_http_client()
+    assert not client_m.is_closed
+    with meta:
+        pass
+    assert client_m.is_closed
+
+    baseten = BasetenClient(api_key="k", transport=transport)
+    client_b = baseten._get_http_client()
+    assert not client_b.is_closed
+    baseten.close()
+    assert client_b.is_closed
+
+    # Verify pyx.run._phase1 closes every live client in a finally block even on exception.
+    closed: list[str] = []
+
+    class _FakeClient:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    ledger_file = tmp_path / "ledger.json"
+    ledger_file.write_text("{}")
+    monkeypatch.setenv("PYX_SPEND_LEDGER", str(ledger_file))
+
+    import agents.meta_client as mc_mod
+    import agents.baseten_client as bc_mod
+    import pyx.worker as worker_mod
+    import pyx.phase as phase_mod
+
+    monkeypatch.setattr(mc_mod, "MetaModelClient", lambda ledger=None: _FakeClient("meta"))
+    monkeypatch.setattr(bc_mod, "BasetenClient", lambda ledger=None: _FakeClient("baseten"))
+    monkeypatch.setattr(worker_mod, "worker_client", lambda ledger=None: _FakeClient("worker"))
+
+    def _boom(*args: Any, **kwargs: Any) -> int:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(phase_mod, "phase1", _boom)
+    args = types.SimpleNamespace(
+        command="phase1",
+        keyless=False,
+        src=None,
+        out=str(tmp_path),
+        run_id="r_close",
+        eval_sha256="abc",
+        reps=1,
+        pairs=None,
+        eval=str(pyx_run.EVAL_PATH),
+        workers=2,
+    )
+    try:
+        pyx_run._phase1(args)
+    except RuntimeError:
+        pass
+    assert set(closed) == {"meta", "baseten", "worker"}
