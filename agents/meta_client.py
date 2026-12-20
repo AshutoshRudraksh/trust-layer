@@ -172,6 +172,12 @@ class MetaModelClient:
                 self._http_client.close()
                 self._http_client = None
 
+    def __enter__(self) -> "MetaModelClient":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._close_http_client()
+
     def estimate_cost_usd(
         self,
         model: str,

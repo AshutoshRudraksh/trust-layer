@@ -346,7 +346,8 @@ def test_live_clients_expose_close_and_run_closes_them(tmp_path: Path, monkeypat
     baseten = BasetenClient(api_key="k", transport=transport)
     client_b = baseten._get_http_client()
     assert not client_b.is_closed
-    baseten.close()
+    with baseten:
+        pass
     assert client_b.is_closed
 
     # Verify pyx.run._phase1 closes every live client in a finally block even on exception.
@@ -356,7 +357,10 @@ def test_live_clients_expose_close_and_run_closes_them(tmp_path: Path, monkeypat
         def __init__(self, name: str) -> None:
             self.name = name
 
-        def close(self) -> None:
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
             closed.append(self.name)
 
     ledger_file = tmp_path / "ledger.json"

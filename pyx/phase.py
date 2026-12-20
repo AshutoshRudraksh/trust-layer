@@ -5,6 +5,7 @@ invocation makes no repeat calls. No tracing import and no HTTP client here: liv
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -33,6 +34,8 @@ from pyx.worker import WORKER_MODEL
 from pyx.worker_run import AnswerStore, work
 
 CAPS = {"meta": 0.80, "baseten": 2.50}
+CALL_RESERVE_USD = {"meta": 0.02, "baseten": 0.05}
+PROVIDER_FOR = {"worker": "meta", "a": "meta", "b": "baseten", "distill": "meta"}
 DEFAULT_MAX_WORKERS = max(1, int(os.getenv('PYX_MAX_WORKERS', '8')))
 CYCLE0 = (("T1", "clean"), ("T2", "clean"), ("T1", "planted"))
 SPEC = {"worker": ("W", WORKER_MODEL, "responses", "worker"), "a": ("A", META_MODEL, "responses", "judge"),
@@ -52,9 +55,13 @@ class LogFirst:
     """Serve from the log when an unused line matches, else call live and record; keyless has no live."""
 
     def __init__(self, lines: List[Dict[str, Any]], live: Any, log: CallLog, judge: str, model: str,
-                 endpoint: str, kind: str) -> None:
+                 endpoint: str, kind: str, semaphore: Optional[threading.BoundedSemaphore] = None,
+                 provider: Optional[str] = None, budget_slot: Optional[Any] = None) -> None:
         self.replay = ReplayClient(lines, judge=judge, kind=kind, fallback=live is None)
         self.live = live and RecordingClient(live, log, judge=judge, model=model, endpoint=endpoint, kind=kind)
+        self._semaphore = semaphore
+        self._provider = provider
+        self._budget_slot = budget_slot
 
     def _serve(self, method: str, prompt: str, params: Dict[str, Any]) -> Any:
         try:
@@ -62,7 +69,13 @@ class LogFirst:
         except ReplayMissError:
             if not self.live:
                 raise
-            return getattr(self.live, method)(prompt, **params)
+            sem_ctx = self._semaphore if self._semaphore is not None else contextlib.nullcontext()
+            bud_ctx = (self._budget_slot(self._provider)
+                       if self._budget_slot is not None and self._provider is not None
+                       else contextlib.nullcontext())
+            with sem_ctx:
+                with bud_ctx:
+                    return getattr(self.live, method)(prompt, **params)
 
     def respond(self, prompt: str, **params: Any) -> Any:
         return self._serve("respond", prompt, params)
@@ -77,10 +90,19 @@ class Engine:
         self.out, self.run_id, self.ledger = out, run_id, ledger
         self.log = CallLog(out / "calls.jsonl", run_id)
         lines = CallLog(src_log or self.log.path, run_id).read()
-        self.c = {k: LogFirst(lines, (live or {}).get(k), self.log, *v) for k, v in SPEC.items()}
+        self.max_workers = max(1, int(max_workers))
+        self._live_sem = threading.BoundedSemaphore(self.max_workers)
+        self._budget_lock = threading.RLock()
+        self._aborted = False
+        self._reserved_usd: Dict[str, float] = {p: 0.0 for p in CAPS}
+        self._budget_start: Optional[Dict[str, float]] = None
+        self.c = {
+            k: LogFirst(lines, (live or {}).get(k), self.log, *v,
+                        semaphore=self._live_sem, provider=PROVIDER_FOR[k], budget_slot=self.budget_slot)
+            for k, v in SPEC.items()
+        }
         self.checks, self.used = [l for l in lines if l.get("kind") == "checker"], set()
         self._checks_lock = threading.Lock()
-        self.max_workers = max(1, int(max_workers))
         self.store, self.keyless = AnswerStore(out / "answers.jsonl"), not live
         start = out / "budget_start.json"
         if ledger is not None and not start.exists():
@@ -104,19 +126,59 @@ class Engine:
             print(f"spend {p}: start ${d['start']:.8f}, run delta ${d['run_delta']:.8f}, "
                   f"cumulative ${d['cumulative']:.8f}")
 
-    def check_budget(self) -> None:
-        if (self.out / "abort.txt").exists():
-            raise BudgetAbort("aborted earlier")
-        if self.ledger is None:
-            return
-        start = json.loads((self.out / "budget_start.json").read_text())
-        for p, cap in CAPS.items():
-            new = self.ledger.total_usd(p) - start[p]
-            if new > cap:
-                (self.out / "abort.txt").write_text(f"ABORT: new {p} spend ${new:.8f} passed ${cap}\n")
-                raise BudgetAbort(p)
+    def _write_abort(self, message: str) -> None:
+        with self._budget_lock:
+            self._aborted = True
+            abort_path = self.out / "abort.txt"
+            if not abort_path.exists():
+                tmp = self.out / f".abort.{os.getpid()}.{threading.get_ident()}.tmp"
+                tmp.write_text(message)
+                os.replace(tmp, abort_path)
 
-    def _grade(self, task_id: str, text: str) -> Any:
+    def _get_budget_start(self) -> Dict[str, float]:
+        if self._budget_start is None:
+            self._budget_start = json.loads((self.out / "budget_start.json").read_text())
+        return self._budget_start
+
+    def check_budget(self) -> None:
+        with self._budget_lock:
+            if self._aborted or (self.out / "abort.txt").exists():
+                self._aborted = True
+                raise BudgetAbort("aborted earlier")
+            if self.ledger is None:
+                return
+            start = self._get_budget_start()
+            for p, cap in CAPS.items():
+                projected = (self.ledger.total_usd(p) - start[p]) + self._reserved_usd[p]
+                if projected > cap:
+                    self._write_abort(f"ABORT: new {p} spend ${projected:.8f} passed ${cap}\n")
+                    raise BudgetAbort(p)
+
+    @contextlib.contextmanager
+    def budget_slot(self, provider: Optional[str]) -> Any:
+        if self.ledger is None or provider not in CAPS:
+            yield
+            return
+        reserve = CALL_RESERVE_USD[provider] if self.max_workers > 1 else 0.0
+        with self._budget_lock:
+            if self._aborted or (self.out / "abort.txt").exists():
+                self._aborted = True
+                raise BudgetAbort("aborted earlier")
+            start = self._get_budget_start()
+            for p, cap in CAPS.items():
+                extra = reserve if p == provider else 0.0
+                projected = (self.ledger.total_usd(p) - start[p]) + self._reserved_usd[p] + extra
+                if projected > cap:
+                    self._write_abort(f"ABORT: new {p} spend ${projected:.8f} passed ${cap}\n")
+                    raise BudgetAbort(p)
+            self._reserved_usd[provider] += reserve
+        try:
+            yield
+        finally:
+            with self._budget_lock:
+                self._reserved_usd[provider] = max(0.0, self._reserved_usd[provider] - reserve)
+
+    def _grade(self, task_id: str, text: str, inner_workers: Optional[int] = None) -> Any:
         rubric, sha = load_rubric(task_id, role="checker"), _sha256(text)
         matched_line = None
         with self._checks_lock:
@@ -140,9 +202,11 @@ class Engine:
             _check_against_log(task_id, text, matched_line)
         else:
             self.log.append_checker(task_id, text, rubric, check_answer(text, rubric))
-        return grade_answer(text, task_id, self.c["a"], self.c["b"], max_workers=self.max_workers)
+        w = self.max_workers if inner_workers is None else max(1, int(inner_workers))
+        return grade_answer(text, task_id, self.c["a"], self.c["b"], max_workers=w)
 
-    def _compute_cell(self, task_id: str, copy: str, rid: str, seed: int, ctx: ArmContext) -> Tuple[bool, Any, Any]:
+    def _compute_cell(self, task_id: str, copy: str, rid: str, seed: int, ctx: ArmContext,
+                      inner_workers: Optional[int] = None) -> Tuple[bool, Any, Any]:
         self.check_budget()
         existing = self.store.find((rid, seed, ctx.arm, task_id, copy))
         if existing is not None:
@@ -154,12 +218,12 @@ class Engine:
             from pyx.worker_run import _ask
             text, fault = _ask(build_worker_prompt(task_id, copy, ctx.text), self.c["worker"])
             if text is None:
-                (self.out / "abort.txt").write_text(f"ABORT: budget stop: {[f'{task_id} {copy}: {fault}']}\n")
+                self._write_abort(f"ABORT: budget stop: {[f'{task_id} {copy}: {fault}']}\n")
                 raise BudgetAbort(f"{task_id} {copy}: {fault}")
             answer = Answer(rid, seed, ctx.arm, task_id, copy, text, trace_id(rid, task_id, text),
                             WORKER_MODEL, tuple(ctx.lesson_ids))
             new = True
-        report = self._grade(task_id, answer.answer_text)
+        report = self._grade(task_id, answer.answer_text, inner_workers=inner_workers)
         return new, answer, report
 
     def _commit_cell(self, new: bool, answer: Any, report: Any, rid: str, seed: int, copy: str, tsv: str) -> Tuple[Any, Any]:
@@ -168,8 +232,9 @@ class Engine:
             DecisionLog(self.out / tsv).append(rows_from_grade(report, rid, seed, copy))
         return answer, report
 
-    def cell(self, task_id: str, copy: str, rid: str, seed: int, ctx: ArmContext, tsv: str) -> Tuple[Any, Any]:
-        new, answer, report = self._compute_cell(task_id, copy, rid, seed, ctx)
+    def cell(self, task_id: str, copy: str, rid: str, seed: int, ctx: ArmContext, tsv: str,
+             inner_workers: Optional[int] = None) -> Tuple[Any, Any]:
+        new, answer, report = self._compute_cell(task_id, copy, rid, seed, ctx, inner_workers=inner_workers)
         return self._commit_cell(new, answer, report, rid, seed, copy, tsv)
 
     def fallback_serves(self) -> int:
@@ -179,9 +244,10 @@ class Engine:
         seqs = {c.replay._lines[i]["seq"] for c in self.c.values() for i in c.replay._served}
         return sorted(seqs | {self.checks[i]["seq"] for i in self.used})
 
-    def runner(self) -> Any:
+    def runner(self, inner_workers: Optional[int] = None) -> Any:
         def run(task_id: str, ctx: ArmContext, rid: str) -> Any:
-            return self.cell(task_id, "clean", rid, int(rid[len(self.run_id) + 2]), ctx, "replay_grades.tsv")[1]
+            return self.cell(task_id, "clean", rid, int(rid[len(self.run_id) + 2]), ctx, "replay_grades.tsv",
+                             inner_workers=inner_workers)[1]
         return run
 
 
@@ -193,14 +259,17 @@ def _stage1(eng: Engine, reps: int) -> None:
         for task_id, copy in CYCLE0
     ]
 
+    use_outer_c0 = not eng.keyless and eng.max_workers > 1 and len(cell_specs) > 1
+    inner_c0 = 1 if use_outer_c0 else eng.max_workers
+
     def _run_cycle0_item(spec: Tuple[int, str, str, str]):
         rep, task_id, copy, rid = spec
-        new, answer, report = eng._compute_cell(task_id, copy, rid, rep, no_memory())
+        new, answer, report = eng._compute_cell(task_id, copy, rid, rep, no_memory(), inner_workers=inner_c0)
         eng.check_budget()
-        cands, _faults = distill_reports([(report, answer.answer_text)], rid, eng.c["distill"], max_workers=eng.max_workers)
+        cands, _faults = distill_reports([(report, answer.answer_text)], rid, eng.c["distill"], max_workers=inner_c0)
         return rep, task_id, copy, rid, new, answer, report, cands
 
-    if not eng.keyless and eng.max_workers > 1 and len(cell_specs) > 1:
+    if use_outer_c0:
         with ThreadPoolExecutor(max_workers=min(eng.max_workers, len(cell_specs))) as pool:
             cell_results = list(pool.map(_run_cycle0_item, cell_specs))
     else:
@@ -226,7 +295,7 @@ def _stage1(eng: Engine, reps: int) -> None:
     if not eng.keyless and eng.max_workers > 1 and len(passed) > 1:
         with ThreadPoolExecutor(max_workers=min(eng.max_workers, len(passed))) as pool:
             replayed_rows = list(pool.map(
-                lambda item: (item[0], item[1], *replay_reps(item[0], ["T1", "T2"], eng.runner(), baselines, rid0, item[1])),
+                lambda item: (item[0], item[1], *replay_reps(item[0], ["T1", "T2"], eng.runner(inner_workers=1), baselines, rid0, item[1])),
                 passed,
             ))
     else:
@@ -245,7 +314,7 @@ def _stage1(eng: Engine, reps: int) -> None:
 def _baselines(eng: Engine, reps: int) -> List[Any]:
     if not eng.keyless and eng.max_workers > 1 and reps > 1:
         with ThreadPoolExecutor(max_workers=min(eng.max_workers, reps)) as pool:
-            return list(pool.map(lambda i: without_runs(["T1", "T2"], eng.runner(), f"{eng.run_id}_r{i}", i), range(reps)))
+            return list(pool.map(lambda i: without_runs(["T1", "T2"], eng.runner(inner_workers=1), f"{eng.run_id}_r{i}", i), range(reps)))
     return [without_runs(["T1", "T2"], eng.runner(), f"{eng.run_id}_r{i}", i) for i in range(reps)]
 
 
@@ -265,7 +334,7 @@ def _stage2(eng: Engine, reps: int, pairs: Path) -> None:
     baselines = _baselines(eng, reps) if named else []
     if not eng.keyless and eng.max_workers > 1 and len(named) > 1:
         with ThreadPoolExecutor(max_workers=min(eng.max_workers, len(named))) as pool:
-            verdicts = list(pool.map(lambda pair: pair_reps(cands[pair[0]], cands[pair[1]], ["T1", "T2"], eng.runner(), baselines, eng.run_id), named))
+            verdicts = list(pool.map(lambda pair: pair_reps(cands[pair[0]], cands[pair[1]], ["T1", "T2"], eng.runner(inner_workers=1), baselines, eng.run_id), named))
     else:
         verdicts = [pair_reps(cands[a], cands[b], ["T1", "T2"], eng.runner(), baselines, eng.run_id) for a, b in named]
     if Path(pairs) != eng.out / "pairs.txt":
@@ -358,7 +427,7 @@ def phase2(out: Any, run_id: str, eval_sha256: str, reps: int, live: Optional[Di
             ]
             with ThreadPoolExecutor(max_workers=min(eng.max_workers, len(c0_specs))) as pool:
                 c0_res = list(pool.map(
-                    lambda s: (s[0], s[1], s[2], s[3], *eng._compute_cell(s[1], s[2], s[3], s[0], no_memory())),
+                    lambda s: (s[0], s[1], s[2], s[3], *eng._compute_cell(s[1], s[2], s[3], s[0], no_memory(), inner_workers=1)),
                     c0_specs,
                 ))
             c0_by_key = {}
@@ -375,7 +444,7 @@ def phase2(out: Any, run_id: str, eval_sha256: str, reps: int, live: Optional[Di
                         c1_specs.append((rep, task_id, ctx, f"{run_id}_c1_r{rep}"))
             with ThreadPoolExecutor(max_workers=min(eng.max_workers, len(c1_specs))) as pool:
                 c1_res = list(pool.map(
-                    lambda s: (s[0], s[1], s[2], s[3], *eng._compute_cell(s[1], "clean", s[3], s[0], s[2])),
+                    lambda s: (s[0], s[1], s[2], s[3], *eng._compute_cell(s[1], "clean", s[3], s[0], s[2], inner_workers=1)),
                     c1_specs,
                 ))
             c1_iter = iter(c1_res)

@@ -92,6 +92,12 @@ class BasetenClient:
                 self._http_client.close()
                 self._http_client = None
 
+    def __enter__(self) -> "BasetenClient":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._close_http_client()
+
     def estimate_cost_usd(self, input_tokens: int, output_tokens: int) -> float:
         p = BASETEN_PRICING
         cost = (max(0, input_tokens) / 1e6) * p.input_per_million_usd + (

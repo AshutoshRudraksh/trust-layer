@@ -11,6 +11,7 @@ criterion on it is inconclusive. Tracing is not in this path.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import sys
 from collections import defaultdict
@@ -176,10 +177,20 @@ def _phase1(args: Any) -> int:
         meta = MetaModelClient(ledger=ledger)
         live = {"worker": worker_client(ledger=ledger), "a": meta, "b": BasetenClient(ledger=ledger), "distill": meta}
     workers = 1 if args.keyless else (args.workers if getattr(args, "workers", None) is not None else 8)
-    if args.command == "phase2":
-        return phase2(args.out, args.run_id, args.eval_sha256, args.reps, live, ledger, src, Path(args.eval), max_workers=workers)
-    return phase1(args.out, args.run_id, args.eval_sha256, args.reps, args.pairs and Path(args.pairs), live, ledger,
-                  src, Path(args.eval), max_workers=workers)
+    with contextlib.ExitStack() as stack:
+        if live:
+            seen_ids = set()
+            for client in live.values():
+                if client is not None and id(client) not in seen_ids:
+                    seen_ids.add(id(client))
+                    if hasattr(client, "__enter__") and hasattr(client, "__exit__"):
+                        stack.enter_context(client)
+                    elif callable(getattr(client, "_close_http_client", None)):
+                        stack.callback(client._close_http_client)
+        if args.command == "phase2":
+            return phase2(args.out, args.run_id, args.eval_sha256, args.reps, live, ledger, src, Path(args.eval), max_workers=workers)
+        return phase1(args.out, args.run_id, args.eval_sha256, args.reps, args.pairs and Path(args.pairs), live, ledger,
+                      src, Path(args.eval), max_workers=workers)
 
 
 def main(argv: Optional[Sequence[str]] = None, stdin: TextIO = sys.stdin, out: TextIO = sys.stdout) -> int:
