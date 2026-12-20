@@ -11,6 +11,8 @@ them back with no key and fails on a miss or an unserved line.
 """
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
@@ -63,6 +65,7 @@ DISTILL_PARAMS = {"role": "memory-consolidation", "reasoning_effort": "low", "ma
                   "temperature": 0}
 _FAULTS = (EmptyReplyError, RateLimitedError)
 Pairs = Sequence[Tuple[GradeReport, str]]  # (graded report, the answer text it graded)
+DEFAULT_MAX_WORKERS = max(1, int(os.getenv('PYX_MAX_WORKERS', '8')))
 
 
 def trace_id(run_id: str, task_id: str, answer_text: str) -> str:
@@ -85,15 +88,26 @@ def _distill_one(failed: FailedCriterion, answer: str, tid: str, client: Any) ->
     return None, f"{failed.criterion_id}: MALFORMED after one retry: {reply[:80]!r}"
 
 
-def distill_reports(pairs: Pairs, run_id: str, client: Any) -> Tuple[List[Candidate], List[str]]:
+def distill_reports(pairs: Pairs, run_id: str, client: Any,
+                    max_workers: int = DEFAULT_MAX_WORKERS) -> Tuple[List[Candidate], List[str]]:
     """One distiller call per failed criterion. Returns the candidates and the faults."""
-    candidates, faults = [], []
+    work_items = []
     for report, answer in pairs:
         tid = trace_id(run_id, report.task_id, answer)
         for failed in failure_view(report):
-            cand, fault = _distill_one(failed, answer, tid, client)
-            candidates += [cand] if cand else []
-            faults += [fault] if fault else []
+            work_items.append((failed, answer, tid))
+    is_replay = isinstance(client, ReplayClient) or (hasattr(client, "replay") and getattr(client, "live", None) is None)
+    if max_workers > 1 and len(work_items) > 1 and not is_replay:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(work_items))) as pool:
+            results = list(pool.map(lambda it: _distill_one(it[0], it[1], it[2], client), work_items))
+    else:
+        results = [_distill_one(failed, answer, tid, client) for failed, answer, tid in work_items]
+    candidates, faults = [], []
+    for cand, fault in results:
+        if cand:
+            candidates.append(cand)
+        if fault:
+            faults.append(fault)
     return candidates, faults
 
 

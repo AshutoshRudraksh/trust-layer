@@ -77,8 +77,7 @@ def poison_condition(reps: int, run_id: str, log: PathLike, store: PathLike, **k
 def grade(answers: Sequence[Answer], log: PathLike, tsv: PathLike, meta: Optional[Any] = None,
           baseten: Optional[Any] = None, keyless: bool = False) -> List[Any]:
     pairs = [(a.task_id, a.answer_text) for a in answers]
-    reports = grade_keyless(pairs, log) if keyless else [
-        grade_live([p], "grade", log, meta=meta, baseten=baseten)[0] for p in pairs]
+    reports = grade_keyless(pairs, log) if keyless else grade_live(pairs, "grade", log, meta=meta, baseten=baseten)
     for a, r in zip(answers, reports):
         DecisionLog(tsv).append(rows_from_grade(r, run_id=a.run_id, seed=a.seed, copy=a.copy))
     return reports

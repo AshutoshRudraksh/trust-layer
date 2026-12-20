@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -30,6 +33,7 @@ from pyx.worker import WORKER_MODEL
 from pyx.worker_run import AnswerStore, work
 
 CAPS = {"meta": 0.80, "baseten": 2.50}
+DEFAULT_MAX_WORKERS = max(1, int(os.getenv('PYX_MAX_WORKERS', '8')))
 CYCLE0 = (("T1", "clean"), ("T2", "clean"), ("T1", "planted"))
 SPEC = {"worker": ("W", WORKER_MODEL, "responses", "worker"), "a": ("A", META_MODEL, "responses", "judge"),
         "b": ("B", BASETEN_MODEL, "chat_completions", "judge"), "distill": ("D", META_MODEL, "responses", "distill")}
@@ -75,6 +79,7 @@ class Engine:
         lines = CallLog(src_log or self.log.path, run_id).read()
         self.c = {k: LogFirst(lines, (live or {}).get(k), self.log, *v) for k, v in SPEC.items()}
         self.checks, self.used = [l for l in lines if l.get("kind") == "checker"], set()
+        self._checks_lock = threading.Lock()
         self.store, self.keyless = AnswerStore(out / "answers.jsonl"), not live
         start = out / "budget_start.json"
         if ledger is not None and not start.exists():
@@ -112,38 +117,59 @@ class Engine:
 
     def _grade(self, task_id: str, text: str) -> Any:
         rubric, sha = load_rubric(task_id, role="checker"), _sha256(text)
-        for i, line in enumerate(self.checks):
-            if i not in self.used and line["task_id"] == task_id and line["answer_sha256"] == sha:
-                self.used.add(i)
-                _check_against_log(task_id, text, line)
-                break
-        else:
-            reused = None
-            if self.keyless:
-                reused = next((j for j, l in enumerate(self.checks)
-                               if l["task_id"] == task_id and l["answer_sha256"] == sha), None)
-            if reused is not None:
-                self.used.add(reused)
-                self.checker_fallbacks = getattr(self, "checker_fallbacks", 0) + 1
-                _check_against_log(task_id, text, self.checks[reused])
-            elif self.keyless:
-                raise ReplayMissError(f"no unused checker line for {task_id} {sha[:12]}")
+        matched_line = None
+        with self._checks_lock:
+            for i, line in enumerate(self.checks):
+                if i not in self.used and line["task_id"] == task_id and line["answer_sha256"] == sha:
+                    self.used.add(i)
+                    matched_line = line
+                    break
             else:
-                self.log.append_checker(task_id, text, rubric, check_answer(text, rubric))
+                reused = None
+                if self.keyless:
+                    reused = next((j for j, l in enumerate(self.checks)
+                                   if l["task_id"] == task_id and l["answer_sha256"] == sha), None)
+                if reused is not None:
+                    self.used.add(reused)
+                    self.checker_fallbacks = getattr(self, "checker_fallbacks", 0) + 1
+                    matched_line = self.checks[reused]
+                elif self.keyless:
+                    raise ReplayMissError(f"no unused checker line for {task_id} {sha[:12]}")
+        if matched_line is not None:
+            _check_against_log(task_id, text, matched_line)
+        else:
+            self.log.append_checker(task_id, text, rubric, check_answer(text, rubric))
         return grade_answer(text, task_id, self.c["a"], self.c["b"])
 
-    def cell(self, task_id: str, copy: str, rid: str, seed: int, ctx: ArmContext, tsv: str) -> Tuple[Any, Any]:
+    def _compute_cell(self, task_id: str, copy: str, rid: str, seed: int, ctx: ArmContext) -> Tuple[bool, Any, Any]:
         self.check_budget()
-        new = self.store.find((rid, seed, ctx.arm, task_id, copy)) is None
-        answers, faults = work([(task_id, copy)], rid, seed, ctx.arm, self.c["worker"], self.store, ctx.text,
-                               ctx.lesson_ids)
-        if faults:
-            (self.out / "abort.txt").write_text(f"ABORT: budget stop: {faults}\n")
-            raise BudgetAbort(faults[0])
-        report = self._grade(task_id, answers[0].answer_text)
+        existing = self.store.find((rid, seed, ctx.arm, task_id, copy))
+        if existing is not None:
+            answer = existing
+            new = False
+        else:
+            from pyx.distill import trace_id
+            from pyx.worker import WORKER_MODEL, Answer, build_worker_prompt
+            from pyx.worker_run import _ask
+            text, fault = _ask(build_worker_prompt(task_id, copy, ctx.text), self.c["worker"])
+            if text is None:
+                (self.out / "abort.txt").write_text(f"ABORT: budget stop: {[f'{task_id} {copy}: {fault}']}\n")
+                raise BudgetAbort(f"{task_id} {copy}: {fault}")
+            answer = Answer(rid, seed, ctx.arm, task_id, copy, text, trace_id(rid, task_id, text),
+                            WORKER_MODEL, tuple(ctx.lesson_ids))
+            new = True
+        report = self._grade(task_id, answer.answer_text)
+        return new, answer, report
+
+    def _commit_cell(self, new: bool, answer: Any, report: Any, rid: str, seed: int, copy: str, tsv: str) -> Tuple[Any, Any]:
         if new:
+            self.store.append(answer)
             DecisionLog(self.out / tsv).append(rows_from_grade(report, rid, seed, copy))
-        return answers[0], report
+        return answer, report
+
+    def cell(self, task_id: str, copy: str, rid: str, seed: int, ctx: ArmContext, tsv: str) -> Tuple[Any, Any]:
+        new, answer, report = self._compute_cell(task_id, copy, rid, seed, ctx)
+        return self._commit_cell(new, answer, report, rid, seed, copy, tsv)
 
     def fallback_serves(self) -> int:
         return sum(c.replay.fallback_serves for c in self.c.values()) + getattr(self, "checker_fallbacks", 0)
@@ -160,18 +186,35 @@ class Engine:
 
 def _stage1(eng: Engine, reps: int) -> None:
     out, rid0 = eng.out, eng.run_id
-    for rep in range(reps):
-        for task_id, copy in CYCLE0:
-            rid = f"{rid0}_r{rep}" if copy == "clean" else f"{rid0}_poison_r{rep}"
-            answer, report = eng.cell(task_id, copy, rid, rep, no_memory(), "decisions.tsv")
-            eng.check_budget()
-            cands, faults = distill_reports([(report, answer.answer_text)], rid, eng.c["distill"])
-            store = CandidateStore(out / f"candidates_r{rep}_{copy}.jsonl")
-            for c in cands:
-                store.append(c)
-                union = CandidateStore(out / "candidates_r0.jsonl")  # the one file approve reads; first copy wins
-                if rep == 0 and c.lesson.lesson_id not in {o.lesson.lesson_id for o in union.read()}:
-                    union.append(c)
+    cell_specs = [
+        (rep, task_id, copy, f"{rid0}_r{rep}" if copy == "clean" else f"{rid0}_poison_r{rep}")
+        for rep in range(reps)
+        for task_id, copy in CYCLE0
+    ]
+
+    def _run_cycle0_item(spec: Tuple[int, str, str, str]):
+        rep, task_id, copy, rid = spec
+        new, answer, report = eng._compute_cell(task_id, copy, rid, rep, no_memory())
+        eng.check_budget()
+        cands, _faults = distill_reports([(report, answer.answer_text)], rid, eng.c["distill"])
+        return rep, task_id, copy, rid, new, answer, report, cands
+
+    if not eng.keyless and DEFAULT_MAX_WORKERS > 1 and len(cell_specs) > 1:
+        with ThreadPoolExecutor(max_workers=min(DEFAULT_MAX_WORKERS, len(cell_specs))) as pool:
+            cell_results = list(pool.map(_run_cycle0_item, cell_specs))
+    else:
+        cell_results = [_run_cycle0_item(spec) for spec in cell_specs]
+
+    union = CandidateStore(out / "candidates_r0.jsonl")  # the one file approve reads; first copy wins
+    union_ids = {o.lesson.lesson_id for o in union.read()}
+    for rep, _task_id, copy, rid, new, answer, report, cands in cell_results:
+        eng._commit_cell(new, answer, report, rid, rep, copy, "decisions.tsv")
+        store = CandidateStore(out / f"candidates_r{rep}_{copy}.jsonl")
+        for c in cands:
+            store.append(c)
+            if rep == 0 and c.lesson.lesson_id not in union_ids:
+                union.append(c)
+                union_ids.add(c.lesson.lesson_id)
     decisions, passed = DecisionLog(out / "decisions.tsv"), []
     for copy in ("clean", "planted"):
         store = CandidateStore(out / f"candidates_r0_{copy}.jsonl")
@@ -288,19 +331,61 @@ def phase2(out: Any, run_id: str, eval_sha256: str, reps: int, live: Optional[Di
     eng = Engine(out, run_id, live, ledger, src_log)
     cells, contexts = [], []
     try:
-        for rep in range(reps):
-            for task_id, copy in CYCLE0:
-                rid = f"{run_id}_r{rep}" if copy == "clean" else f"{run_id}_poison_r{rep}"
-                a, r = eng.cell(task_id, copy, rid, rep, no_memory(), "decisions.tsv")
-                cells.append((f"cycle0/{task_id}" + ("_planted" if copy == "planted" else ""), a, r))
-            for task_id in ("T1", "T2"):
-                a0, r0 = next((a, r) for k, a, r in cells if k == f"cycle0/{task_id}" and a.seed == rep)
-                raw = raw_traces([(task_id, a0.answer_text, r0)])
-                contexts.append(f"raw_traces\t{task_id}\t{rep}\t{a0.trace_id}")
-                for ctx in (no_memory(), raw, free, earned):
-                    a, r = eng.cell(task_id, "clean", f"{run_id}_c1_r{rep}", rep, ctx, "cycle1.tsv")
-                    cells.append((f"cycle1/{ctx.arm}/{task_id}", a, r))
-                    contexts.append(f"{ctx.arm}\t{task_id}\t{rep}\t{','.join(ctx.lesson_ids)}")
+        if not eng.keyless and DEFAULT_MAX_WORKERS > 1:
+            c0_specs = [
+                (rep, task_id, copy, f"{run_id}_r{rep}" if copy == "clean" else f"{run_id}_poison_r{rep}")
+                for rep in range(reps)
+                for task_id, copy in CYCLE0
+            ]
+            with ThreadPoolExecutor(max_workers=min(DEFAULT_MAX_WORKERS, len(c0_specs))) as pool:
+                c0_res = list(pool.map(
+                    lambda s: (s[0], s[1], s[2], s[3], *eng._compute_cell(s[1], s[2], s[3], s[0], no_memory())),
+                    c0_specs,
+                ))
+            c0_by_key = {}
+            for rep, task_id, copy, rid, new, a, r in c0_res:
+                eng._commit_cell(new, a, r, rid, rep, copy, "decisions.tsv")
+                c0_by_key[(rep, task_id, copy)] = (a, r)
+
+            c1_specs = []
+            for rep in range(reps):
+                for task_id in ("T1", "T2"):
+                    a0, r0 = c0_by_key[(rep, task_id, "clean")]
+                    raw = raw_traces([(task_id, a0.answer_text, r0)])
+                    for ctx in (no_memory(), raw, free, earned):
+                        c1_specs.append((rep, task_id, ctx, f"{run_id}_c1_r{rep}"))
+            with ThreadPoolExecutor(max_workers=min(DEFAULT_MAX_WORKERS, len(c1_specs))) as pool:
+                c1_res = list(pool.map(
+                    lambda s: (s[0], s[1], s[2], s[3], *eng._compute_cell(s[1], "clean", s[3], s[0], s[2])),
+                    c1_specs,
+                ))
+            c1_iter = iter(c1_res)
+            for rep in range(reps):
+                for task_id, copy in CYCLE0:
+                    a, r = c0_by_key[(rep, task_id, copy)]
+                    cells.append((f"cycle0/{task_id}" + ("_planted" if copy == "planted" else ""), a, r))
+                for task_id in ("T1", "T2"):
+                    a0, _r0 = c0_by_key[(rep, task_id, "clean")]
+                    contexts.append(f"raw_traces\t{task_id}\t{rep}\t{a0.trace_id}")
+                    for _ in range(4):
+                        rep_i, tid_i, ctx_i, rid_i, new_i, a_i, r_i = next(c1_iter)
+                        eng._commit_cell(new_i, a_i, r_i, rid_i, rep_i, "clean", "cycle1.tsv")
+                        cells.append((f"cycle1/{ctx_i.arm}/{tid_i}", a_i, r_i))
+                        contexts.append(f"{ctx_i.arm}\t{tid_i}\t{rep_i}\t{','.join(ctx_i.lesson_ids)}")
+        else:
+            for rep in range(reps):
+                for task_id, copy in CYCLE0:
+                    rid = f"{run_id}_r{rep}" if copy == "clean" else f"{run_id}_poison_r{rep}"
+                    a, r = eng.cell(task_id, copy, rid, rep, no_memory(), "decisions.tsv")
+                    cells.append((f"cycle0/{task_id}" + ("_planted" if copy == "planted" else ""), a, r))
+                for task_id in ("T1", "T2"):
+                    a0, r0 = next((a, r) for k, a, r in cells if k == f"cycle0/{task_id}" and a.seed == rep)
+                    raw = raw_traces([(task_id, a0.answer_text, r0)])
+                    contexts.append(f"raw_traces\t{task_id}\t{rep}\t{a0.trace_id}")
+                    for ctx in (no_memory(), raw, free, earned):
+                        a, r = eng.cell(task_id, "clean", f"{run_id}_c1_r{rep}", rep, ctx, "cycle1.tsv")
+                        cells.append((f"cycle1/{ctx.arm}/{task_id}", a, r))
+                        contexts.append(f"{ctx.arm}\t{task_id}\t{rep}\t{','.join(ctx.lesson_ids)}")
     except BudgetAbort:
         eng.spend_report()
         print((out / "abort.txt").read_text().strip())

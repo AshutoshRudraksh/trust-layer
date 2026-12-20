@@ -183,14 +183,14 @@ def test_http_clients_reuse_persistent_httpx_client(tmp_path: Path) -> None:
     assert isinstance(c1, httpx.Client)
     meta.respond("hi again", role="eval-runner", max_output_tokens=32)
     assert getattr(meta, "_http_client", None) is c1
-    meta.close()
+    meta._close_http_client()
 
     baseten.chat("hi", max_tokens=32)
     b1 = getattr(baseten, "_http_client", None)
     assert isinstance(b1, httpx.Client)
     baseten.chat("hi again", max_tokens=32)
     assert getattr(baseten, "_http_client", None) is b1
-    baseten.close()
+    baseten._close_http_client()
 
 
 def test_judge_criterion_and_grade_answer_run_concurrently() -> None:

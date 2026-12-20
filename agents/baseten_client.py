@@ -9,6 +9,7 @@ The key is read from BASETEN_API_KEY only.
 from __future__ import annotations
 
 import os
+import threading
 import time
 import uuid
 import warnings
@@ -73,6 +74,23 @@ class BasetenClient:
         self.guide_usd = guide_usd
         self._transport = transport
         self._sleep = sleep
+        self._http_client: Optional[httpx.Client] = None
+        self._http_lock = threading.Lock()
+
+    def _get_http_client(self) -> httpx.Client:
+        with self._http_lock:
+            if self._http_client is None or self._http_client.is_closed:
+                limits = httpx.Limits(max_connections=32, max_keepalive_connections=16)
+                self._http_client = httpx.Client(
+                    timeout=self.timeout_s, transport=self._transport, limits=limits
+                )
+            return self._http_client
+
+    def _close_http_client(self) -> None:
+        with self._http_lock:
+            if self._http_client is not None and not self._http_client.is_closed:
+                self._http_client.close()
+                self._http_client = None
 
     def estimate_cost_usd(self, input_tokens: int, output_tokens: int) -> float:
         p = BASETEN_PRICING
@@ -95,8 +113,8 @@ class BasetenClient:
             name="baseten.chat_completions",
             attributes={"model": self.model, "max_tokens": max_tokens, "temperature": temperature},
         ) as span:
-            with httpx.Client(timeout=self.timeout_s, transport=self._transport) as client:
-                resp = post_with_backoff(client, BASETEN_URL, headers=headers, json=body, sleep=self._sleep)
+            client = self._get_http_client()
+            resp = post_with_backoff(client, BASETEN_URL, headers=headers, json=body, sleep=self._sleep)
             data = resp.json()
             usage = data.get("usage") or {}
             in_tok = int(usage.get("prompt_tokens") or 0)

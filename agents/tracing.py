@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -32,6 +33,8 @@ class TraceCollector:
         self.phoenix_endpoint = os.getenv("PHOENIX_COLLECTOR_ENDPOINT", "http://localhost:6006/v1/traces")
         self.langsmith_project = os.getenv("LANGCHAIN_PROJECT", project_name)
         self._spans: List[SpanRecord] = []
+        self._lock = threading.Lock()
+        self._local = threading.local()
 
     @contextmanager
     def start_span(
@@ -59,7 +62,17 @@ class TraceCollector:
         finally:
             span.duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             span.ended_at = datetime.now(timezone.utc).isoformat()
-            self._spans.append(span)
+            self._local.last_span = span
+            with self._lock:
+                self._spans.append(span)
+
+    def last_span(self) -> Optional[SpanRecord]:
+        span = getattr(self._local, 'last_span', None)
+        if span is not None:
+            return span
+        with self._lock:
+            return self._spans[-1] if self._spans else None
 
     def list_spans(self) -> List[SpanRecord]:
-        return list(self._spans)
+        with self._lock:
+            return list(self._spans)
