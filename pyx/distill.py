@@ -89,7 +89,7 @@ def _distill_one(failed: FailedCriterion, answer: str, tid: str, client: Any) ->
 
 
 def distill_reports(pairs: Pairs, run_id: str, client: Any,
-                    max_workers: int = DEFAULT_MAX_WORKERS) -> Tuple[List[Candidate], List[str]]:
+                    max_workers: int = 1) -> Tuple[List[Candidate], List[str]]:
     """One distiller call per failed criterion. Returns the candidates and the faults."""
     work_items = []
     for report, answer in pairs:

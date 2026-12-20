@@ -108,7 +108,7 @@ def _ask(prompt: str, client: Any) -> Tuple[Optional[str], str]:
 
 def work(tasks: Tasks, run_id: str, seed: int, arm: str, client: Any, store: AnswerStore,
          context: str = "", lesson_ids: Tuple[str, ...] = (),
-         max_workers: int = DEFAULT_MAX_WORKERS) -> Tuple[List[Answer], List[str]]:
+         max_workers: int = 1) -> Tuple[List[Answer], List[str]]:
     slots: List[Optional[Answer]] = [None] * len(tasks)
     pending: List[Tuple[int, str, str]] = []
     for idx, (task_id, copy) in enumerate(tasks):

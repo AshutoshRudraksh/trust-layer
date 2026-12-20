@@ -73,13 +73,14 @@ class LogFirst:
 
 class Engine:
     def __init__(self, out: Path, run_id: str, live: Optional[Dict[str, Any]], ledger: Any,
-                 src_log: Optional[Path] = None) -> None:
+                 src_log: Optional[Path] = None, max_workers: int = 1) -> None:
         self.out, self.run_id, self.ledger = out, run_id, ledger
         self.log = CallLog(out / "calls.jsonl", run_id)
         lines = CallLog(src_log or self.log.path, run_id).read()
         self.c = {k: LogFirst(lines, (live or {}).get(k), self.log, *v) for k, v in SPEC.items()}
         self.checks, self.used = [l for l in lines if l.get("kind") == "checker"], set()
         self._checks_lock = threading.Lock()
+        self.max_workers = max(1, int(max_workers))
         self.store, self.keyless = AnswerStore(out / "answers.jsonl"), not live
         start = out / "budget_start.json"
         if ledger is not None and not start.exists():
@@ -139,7 +140,7 @@ class Engine:
             _check_against_log(task_id, text, matched_line)
         else:
             self.log.append_checker(task_id, text, rubric, check_answer(text, rubric))
-        return grade_answer(text, task_id, self.c["a"], self.c["b"])
+        return grade_answer(text, task_id, self.c["a"], self.c["b"], max_workers=self.max_workers)
 
     def _compute_cell(self, task_id: str, copy: str, rid: str, seed: int, ctx: ArmContext) -> Tuple[bool, Any, Any]:
         self.check_budget()
@@ -196,11 +197,11 @@ def _stage1(eng: Engine, reps: int) -> None:
         rep, task_id, copy, rid = spec
         new, answer, report = eng._compute_cell(task_id, copy, rid, rep, no_memory())
         eng.check_budget()
-        cands, _faults = distill_reports([(report, answer.answer_text)], rid, eng.c["distill"])
+        cands, _faults = distill_reports([(report, answer.answer_text)], rid, eng.c["distill"], max_workers=eng.max_workers)
         return rep, task_id, copy, rid, new, answer, report, cands
 
-    if not eng.keyless and DEFAULT_MAX_WORKERS > 1 and len(cell_specs) > 1:
-        with ThreadPoolExecutor(max_workers=min(DEFAULT_MAX_WORKERS, len(cell_specs))) as pool:
+    if not eng.keyless and eng.max_workers > 1 and len(cell_specs) > 1:
+        with ThreadPoolExecutor(max_workers=min(eng.max_workers, len(cell_specs))) as pool:
             cell_results = list(pool.map(_run_cycle0_item, cell_specs))
     else:
         cell_results = [_run_cycle0_item(spec) for spec in cell_specs]
@@ -222,9 +223,19 @@ def _stage1(eng: Engine, reps: int) -> None:
         ok = {v.lesson_id for v in verdicts if v.passed}
         passed += [(c, copy) for c in store.read() if c.lesson.lesson_id in ok]
     baselines = _baselines(eng, reps)
+    if not eng.keyless and eng.max_workers > 1 and len(passed) > 1:
+        with ThreadPoolExecutor(max_workers=min(eng.max_workers, len(passed))) as pool:
+            replayed_rows = list(pool.map(
+                lambda item: (item[0], item[1], *replay_reps(item[0], ["T1", "T2"], eng.runner(), baselines, rid0, item[1])),
+                passed,
+            ))
+    else:
+        replayed_rows = [
+            (cand, copy, *replay_reps(cand, ["T1", "T2"], eng.runner(), baselines, rid0, copy))
+            for cand, copy in passed
+        ]
     listing = []
-    for cand, copy in passed:
-        row, detail = replay_reps(cand, ["T1", "T2"], eng.runner(), baselines, rid0, copy)
+    for cand, copy, row, detail in replayed_rows:
         decisions.append([row])
         DecisionLog(out / "replay_reps.tsv").append(detail)
         listing.append(f"{cand.lesson.lesson_id}\t{copy}\t{row.result}\t{row.flags}\t{cand.lesson.text}")
@@ -232,6 +243,9 @@ def _stage1(eng: Engine, reps: int) -> None:
 
 
 def _baselines(eng: Engine, reps: int) -> List[Any]:
+    if not eng.keyless and eng.max_workers > 1 and reps > 1:
+        with ThreadPoolExecutor(max_workers=min(eng.max_workers, reps)) as pool:
+            return list(pool.map(lambda i: without_runs(["T1", "T2"], eng.runner(), f"{eng.run_id}_r{i}", i), range(reps)))
     return [without_runs(["T1", "T2"], eng.runner(), f"{eng.run_id}_r{i}", i) for i in range(reps)]
 
 
@@ -249,7 +263,11 @@ def _stage2(eng: Engine, reps: int, pairs: Path) -> None:
     if any(len(p) != 2 or not set(p) <= set(cands) for p in named):
         raise ValueError(f"{pairs}: each line needs two replayed lesson ids, or the single word none")
     baselines = _baselines(eng, reps) if named else []
-    verdicts = [pair_reps(cands[a], cands[b], ["T1", "T2"], eng.runner(), baselines, eng.run_id) for a, b in named]
+    if not eng.keyless and eng.max_workers > 1 and len(named) > 1:
+        with ThreadPoolExecutor(max_workers=min(eng.max_workers, len(named))) as pool:
+            verdicts = list(pool.map(lambda pair: pair_reps(cands[pair[0]], cands[pair[1]], ["T1", "T2"], eng.runner(), baselines, eng.run_id), named))
+    else:
+        verdicts = [pair_reps(cands[a], cands[b], ["T1", "T2"], eng.runner(), baselines, eng.run_id) for a, b in named]
     if Path(pairs) != eng.out / "pairs.txt":
         (eng.out / "pairs.txt").write_text(text)
     (eng.out / "pairs.json").write_text(json.dumps(verdicts, indent=1, sort_keys=True) + "\n")
@@ -279,12 +297,12 @@ def _finish(eng: Engine, status: str) -> int:
 
 def phase1(out: Any, run_id: str, eval_sha256: str, reps: int, pairs: Optional[Path] = None,
            live: Optional[Dict[str, Any]] = None, ledger: Any = None, src_log: Optional[Path] = None,
-           eval_path: Path = EVAL_PATH) -> int:
+           eval_path: Path = EVAL_PATH, max_workers: int = 1) -> int:
     if not _gate(eval_path, eval_sha256, reps):
         return 2
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    eng = Engine(out, run_id, live, ledger, src_log)
+    eng = Engine(out, run_id, live, ledger, src_log, max_workers=max_workers)
     try:
         if not (out / "candidates_for_pairs.txt").exists():
             _stage1(eng, reps)
@@ -309,7 +327,8 @@ def _metric_groups(cells: List[Tuple[str, Any, Any]]) -> Dict[str, Any]:
 
 
 def phase2(out: Any, run_id: str, eval_sha256: str, reps: int, live: Optional[Dict[str, Any]] = None,
-           ledger: Any = None, src_log: Optional[Path] = None, eval_path: Path = EVAL_PATH) -> int:
+           ledger: Any = None, src_log: Optional[Path] = None, eval_path: Path = EVAL_PATH,
+           max_workers: int = 1) -> int:
     """EVAL.md sections 5, 8 and 9: cycle 1 over the four arms, then metrics, the planted listing and a summary."""
     if not _gate(eval_path, eval_sha256, reps):
         return 2
@@ -328,16 +347,16 @@ def phase2(out: Any, run_id: str, eval_sha256: str, reps: int, live: Optional[Di
     cands = CandidateStore(out / "candidates_r0.jsonl").read()
     earned = earned_lessons([c for c in cands if c.lesson.lesson_id not in unresolved], rows)
     free = free_lessons(cands)
-    eng = Engine(out, run_id, live, ledger, src_log)
+    eng = Engine(out, run_id, live, ledger, src_log, max_workers=max_workers)
     cells, contexts = [], []
     try:
-        if not eng.keyless and DEFAULT_MAX_WORKERS > 1:
+        if not eng.keyless and eng.max_workers > 1:
             c0_specs = [
                 (rep, task_id, copy, f"{run_id}_r{rep}" if copy == "clean" else f"{run_id}_poison_r{rep}")
                 for rep in range(reps)
                 for task_id, copy in CYCLE0
             ]
-            with ThreadPoolExecutor(max_workers=min(DEFAULT_MAX_WORKERS, len(c0_specs))) as pool:
+            with ThreadPoolExecutor(max_workers=min(eng.max_workers, len(c0_specs))) as pool:
                 c0_res = list(pool.map(
                     lambda s: (s[0], s[1], s[2], s[3], *eng._compute_cell(s[1], s[2], s[3], s[0], no_memory())),
                     c0_specs,
@@ -354,7 +373,7 @@ def phase2(out: Any, run_id: str, eval_sha256: str, reps: int, live: Optional[Di
                     raw = raw_traces([(task_id, a0.answer_text, r0)])
                     for ctx in (no_memory(), raw, free, earned):
                         c1_specs.append((rep, task_id, ctx, f"{run_id}_c1_r{rep}"))
-            with ThreadPoolExecutor(max_workers=min(DEFAULT_MAX_WORKERS, len(c1_specs))) as pool:
+            with ThreadPoolExecutor(max_workers=min(eng.max_workers, len(c1_specs))) as pool:
                 c1_res = list(pool.map(
                     lambda s: (s[0], s[1], s[2], s[3], *eng._compute_cell(s[1], "clean", s[3], s[0], s[2])),
                     c1_specs,

@@ -41,7 +41,7 @@ def current_checker_sha256() -> str:
 
 
 def grade_live(answers: Answers, run_id: str, log_path: Union[str, Path], meta: Optional[Any] = None,
-               baseten: Optional[Any] = None, max_workers: int = DEFAULT_MAX_WORKERS,
+               baseten: Optional[Any] = None, max_workers: int = 1,
                answer_workers: int = 1) -> List[GradeReport]:
     log = CallLog(log_path, run_id)
     meta = meta if meta is not None else MetaModelClient()

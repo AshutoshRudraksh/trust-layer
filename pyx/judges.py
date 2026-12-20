@@ -178,7 +178,7 @@ class GradeReport:
 
 
 def grade_answer(answer_text: str, task_id: str, meta: Any, baseten: Any,
-                 max_workers: int = DEFAULT_MAX_WORKERS) -> GradeReport:
+                 max_workers: int = 1) -> GradeReport:
     rubric = load_rubric(task_id, role="judge")
     by_id = {c["id"]: c for c in rubric["criteria"]}
     checked = list(check_answer(answer_text, rubric))

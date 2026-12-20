@@ -175,10 +175,11 @@ def _phase1(args: Any) -> int:
         ledger = SpendLedger()
         meta = MetaModelClient(ledger=ledger)
         live = {"worker": worker_client(ledger=ledger), "a": meta, "b": BasetenClient(ledger=ledger), "distill": meta}
+    workers = 1 if args.keyless else (args.workers if getattr(args, "workers", None) is not None else 8)
     if args.command == "phase2":
-        return phase2(args.out, args.run_id, args.eval_sha256, args.reps, live, ledger, src, Path(args.eval))
+        return phase2(args.out, args.run_id, args.eval_sha256, args.reps, live, ledger, src, Path(args.eval), max_workers=workers)
     return phase1(args.out, args.run_id, args.eval_sha256, args.reps, args.pairs and Path(args.pairs), live, ledger,
-                  src, Path(args.eval))
+                  src, Path(args.eval), max_workers=workers)
 
 
 def main(argv: Optional[Sequence[str]] = None, stdin: TextIO = sys.stdin, out: TextIO = sys.stdout) -> int:
@@ -201,6 +202,7 @@ def main(argv: Optional[Sequence[str]] = None, stdin: TextIO = sys.stdin, out: T
         ph.add_argument("--reps", type=int, required=True)
         ph.add_argument("--pairs", default=None)
         ph.add_argument("--keyless", action="store_true")
+        ph.add_argument("--workers", type=int, default=None, help="max concurrent live model calls (default 8 live, 1 keyless)")
         ph.add_argument("--from", dest="src", default=None, help="keyless: the run directory whose calls.jsonl serves")
     args = parser.parse_args(argv)
     try:

@@ -198,7 +198,7 @@ def test_judge_criterion_and_grade_answer_run_concurrently() -> None:
     baseten = _SlowClient("PASS", latency_s=0.06)
 
     t0 = time.perf_counter()
-    report = grade_answer("Some answer text", "T1", meta, baseten)
+    report = grade_answer("Some answer text", "T1", meta, baseten, max_workers=8)
     elapsed = time.perf_counter() - t0
 
     # Even on 1 judged criterion, Judge A and Judge B must run concurrently (~0.06s vs 0.12s).
@@ -214,7 +214,7 @@ def test_work_and_distill_run_concurrently_preserving_order(tmp_path: Path) -> N
     tasks = [("T1", "clean"), ("T2", "clean"), ("T1", "planted")]
 
     t0 = time.perf_counter()
-    answers, faults = work(tasks, "r1", 0, "no_memory", worker, store)
+    answers, faults = work(tasks, "r1", 0, "no_memory", worker, store, max_workers=8)
     elapsed = time.perf_counter() - t0
 
     assert faults == []
@@ -225,10 +225,10 @@ def test_work_and_distill_run_concurrently_preserving_order(tmp_path: Path) -> N
     # Distill concurrency across multiple failed criteria
     meta = _SlowClient("FAIL", latency_s=0.02)
     baseten = _SlowClient("FAIL", latency_s=0.02)
-    reports = grade_live([(a.task_id, a.answer_text) for a in answers[:2]], "r1", tmp_path / "grade.jsonl", meta, baseten)
+    reports = grade_live([(a.task_id, a.answer_text) for a in answers[:2]], "r1", tmp_path / "grade.jsonl", meta, baseten, max_workers=8, answer_workers=2)
     distiller = _SlowClient("LESSON: Always report exact parameter counts and dataset metrics.", latency_s=0.05)
     t1 = time.perf_counter()
-    cands, dfaults = distill_reports([(r, a.answer_text) for r, a in zip(reports, answers[:2])], "r1", distiller)
+    cands, dfaults = distill_reports([(r, a.answer_text) for r, a in zip(reports, answers[:2])], "r1", distiller, max_workers=8)
     d_elapsed = time.perf_counter() - t1
 
     assert dfaults == []
