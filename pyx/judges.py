@@ -10,6 +10,8 @@ replies and combines verdicts.
 """
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -17,7 +19,10 @@ from agents.baseten_client import BASETEN_GUIDE_USD
 from agents.http_retry import RateLimitedError
 from agents.meta_client import EmptyReplyError, MetaModelClient
 from pyx.checker import FAIL, PASS, PENDING_JUDGE, Verdict, check_answer
+from pyx.replay_client import ReplayClient
 from pyx.rubric import load_rubric
+
+DEFAULT_MAX_WORKERS = max(1, int(os.getenv('PYX_MAX_WORKERS', '8')))
 
 MALFORMED = "MALFORMED"
 ERROR = "ERROR"
@@ -136,10 +141,24 @@ def self_agreement(first: Sequence[str], second: Sequence[str]) -> Tuple[int, in
     return sum(judges_agree(a, b) for a, b in real), len(real), len(first) - len(real)
 
 
-def judge_criterion(criterion: Dict[str, Any], answer_text: str, meta: Any, baseten: Any) -> JudgedVerdict:
+def _is_replay(client: Any) -> bool:
+    if isinstance(client, ReplayClient):
+        return True
+    # LogFirst in keyless mode has live=None and serves purely from ReplayClient.
+    return hasattr(client, "replay") and getattr(client, "live", None) is None
+
+
+def judge_criterion(criterion: Dict[str, Any], answer_text: str, meta: Any, baseten: Any,
+                    concurrent: bool = False) -> JudgedVerdict:
     prompt = build_judge_prompt(criterion, answer_text)
-    call_a = _run_judge("A", meta, prompt)
-    call_b = _run_judge("B", baseten, prompt)
+    if concurrent and not (_is_replay(meta) and _is_replay(baseten)):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_a = pool.submit(_run_judge, "A", meta, prompt)
+            fut_b = pool.submit(_run_judge, "B", baseten, prompt)
+            call_a, call_b = fut_a.result(), fut_b.result()
+    else:
+        call_a = _run_judge("A", meta, prompt)
+        call_b = _run_judge("B", baseten, prompt)
     status, flags = combine(call_a.verdict, call_b.verdict)
     return JudgedVerdict(criterion["id"], status, criterion["check"], call_a, call_b, flags)
 
@@ -158,16 +177,37 @@ class GradeReport:
     baseten_pricing_assumed: bool
 
 
-def grade_answer(answer_text: str, task_id: str, meta: Any, baseten: Any) -> GradeReport:
+def grade_answer(answer_text: str, task_id: str, meta: Any, baseten: Any,
+                 max_workers: int = 1) -> GradeReport:
     rubric = load_rubric(task_id, role="judge")
     by_id = {c["id"]: c for c in rubric["criteria"]}
+    checked = list(check_answer(answer_text, rubric))
+    pending = [(i, by_id[v.criterion_id]) for i, v in enumerate(checked) if v.status == PENDING_JUDGE]
+    use_pool = max_workers > 1 and pending and not (_is_replay(meta) and _is_replay(baseten))
+
+    judged_map: Dict[int, JudgedVerdict] = {}
+    if use_pool:
+        worker_count = min(max_workers, max(2, len(pending) * 2))
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futs = {}
+            for idx, crit in pending:
+                prompt = build_judge_prompt(crit, answer_text)
+                futs[idx] = (crit, pool.submit(_run_judge, "A", meta, prompt), pool.submit(_run_judge, "B", baseten, prompt))
+            for idx, (crit, fut_a, fut_b) in futs.items():
+                call_a, call_b = fut_a.result(), fut_b.result()
+                status, flags = combine(call_a.verdict, call_b.verdict)
+                judged_map[idx] = JudgedVerdict(crit["id"], status, crit["check"], call_a, call_b, flags)
+    else:
+        for idx, crit in pending:
+            judged_map[idx] = judge_criterion(crit, answer_text, meta, baseten, concurrent=False)
+
     verdicts: List[Union[Verdict, JudgedVerdict]] = []
     agree = both_real = unavailable = 0
-    for verdict in check_answer(answer_text, rubric):
-        if verdict.status != PENDING_JUDGE:
+    for i, verdict in enumerate(checked):
+        if i not in judged_map:
             verdicts.append(verdict)
             continue
-        result = judge_criterion(by_id[verdict.criterion_id], answer_text, meta, baseten)
+        result = judged_map[i]
         if JUDGE_UNAVAILABLE in result.flags:
             unavailable += 1
         else:

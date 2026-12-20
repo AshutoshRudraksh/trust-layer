@@ -11,6 +11,7 @@ criterion on it is inconclusive. Tracing is not in this path.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import sys
 from collections import defaultdict
@@ -77,8 +78,7 @@ def poison_condition(reps: int, run_id: str, log: PathLike, store: PathLike, **k
 def grade(answers: Sequence[Answer], log: PathLike, tsv: PathLike, meta: Optional[Any] = None,
           baseten: Optional[Any] = None, keyless: bool = False) -> List[Any]:
     pairs = [(a.task_id, a.answer_text) for a in answers]
-    reports = grade_keyless(pairs, log) if keyless else [
-        grade_live([p], "grade", log, meta=meta, baseten=baseten)[0] for p in pairs]
+    reports = grade_keyless(pairs, log) if keyless else grade_live(pairs, "grade", log, meta=meta, baseten=baseten)
     for a, r in zip(answers, reports):
         DecisionLog(tsv).append(rows_from_grade(r, run_id=a.run_id, seed=a.seed, copy=a.copy))
     return reports
@@ -176,10 +176,21 @@ def _phase1(args: Any) -> int:
         ledger = SpendLedger()
         meta = MetaModelClient(ledger=ledger)
         live = {"worker": worker_client(ledger=ledger), "a": meta, "b": BasetenClient(ledger=ledger), "distill": meta}
-    if args.command == "phase2":
-        return phase2(args.out, args.run_id, args.eval_sha256, args.reps, live, ledger, src, Path(args.eval))
-    return phase1(args.out, args.run_id, args.eval_sha256, args.reps, args.pairs and Path(args.pairs), live, ledger,
-                  src, Path(args.eval))
+    workers = 1 if args.keyless else (args.workers if getattr(args, "workers", None) is not None else 8)
+    with contextlib.ExitStack() as stack:
+        if live:
+            seen_ids = set()
+            for client in live.values():
+                if client is not None and id(client) not in seen_ids:
+                    seen_ids.add(id(client))
+                    if hasattr(client, "__enter__") and hasattr(client, "__exit__"):
+                        stack.enter_context(client)
+                    elif callable(getattr(client, "_close_http_client", None)):
+                        stack.callback(client._close_http_client)
+        if args.command == "phase2":
+            return phase2(args.out, args.run_id, args.eval_sha256, args.reps, live, ledger, src, Path(args.eval), max_workers=workers)
+        return phase1(args.out, args.run_id, args.eval_sha256, args.reps, args.pairs and Path(args.pairs), live, ledger,
+                      src, Path(args.eval), max_workers=workers)
 
 
 def main(argv: Optional[Sequence[str]] = None, stdin: TextIO = sys.stdin, out: TextIO = sys.stdout) -> int:
@@ -202,6 +213,7 @@ def main(argv: Optional[Sequence[str]] = None, stdin: TextIO = sys.stdin, out: T
         ph.add_argument("--reps", type=int, required=True)
         ph.add_argument("--pairs", default=None)
         ph.add_argument("--keyless", action="store_true")
+        ph.add_argument("--workers", type=int, default=None, help="max concurrent live model calls (default 8 live, 1 keyless)")
         ph.add_argument("--from", dest="src", default=None, help="keyless: the run directory whose calls.jsonl serves")
     args = parser.parse_args(argv)
     try:

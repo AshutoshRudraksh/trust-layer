@@ -13,9 +13,10 @@ import hashlib
 import json
 import os
 import re
+import threading
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 KEY_ENV_NAMES = ("MODEL_API_KEY", "BASETEN_API_KEY", "GITHUB_TOKEN")
 KEY_PATTERNS = re.compile(
@@ -23,6 +24,7 @@ KEY_PATTERNS = re.compile(
     re.I,
 )
 CHECKER_SOURCE = Path(__file__).resolve().parent / "checker.py"
+_CHECKER_SHA_CACHE: Tuple[Optional[Tuple[int, int]], str] = (None, "")
 
 
 class TornLogError(RuntimeError):
@@ -35,6 +37,24 @@ class KeyLeakError(RuntimeError):
 
 def _sha256(text: Union[str, bytes]) -> str:
     return hashlib.sha256(text.encode("utf-8") if isinstance(text, str) else text).hexdigest()
+
+
+def _stat_sig(path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
+def _checker_sha256() -> str:
+    global _CHECKER_SHA_CACHE
+    sig = _stat_sig(CHECKER_SOURCE)
+    if sig is not None and _CHECKER_SHA_CACHE[0] == sig:
+        return _CHECKER_SHA_CACHE[1]
+    digest = _sha256(CHECKER_SOURCE.read_bytes())
+    _CHECKER_SHA_CACHE = (sig, digest)
+    return digest
 
 
 def _canonical(obj: Any) -> str:
@@ -59,6 +79,9 @@ class CallLog:
     def __init__(self, path: Union[str, Path], run_id: str) -> None:
         self.path = Path(path)
         self.run_id = run_id
+        self._lock = threading.Lock()
+        self._seq: Optional[int] = None
+        self._stat_sig: Optional[Tuple[int, int]] = None
 
     def read(self) -> List[Dict[str, Any]]:
         if not self.path.exists():
@@ -76,15 +99,25 @@ class CallLog:
         return out
 
     def _append(self, entry: Dict[str, Any]) -> Dict[str, Any]:
-        entry = {"run_id": self.run_id, "seq": len(self.read()), **entry}
-        line = _canonical(entry)
-        _screen(line)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        return entry
+        with self._lock:
+            sig = _stat_sig(self.path)
+            if self._seq is None or sig != self._stat_sig:
+                if sig is None:
+                    self._seq = 0
+                else:
+                    self._seq = len(self.read())
+                self._stat_sig = sig
+            full = {"run_id": self.run_id, "seq": self._seq, **entry}
+            line = _canonical(full)
+            _screen(line)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._seq += 1
+            self._stat_sig = _stat_sig(self.path)
+            return full
 
     def append_judge(self, *, judge: str, model: str, endpoint: str, params: Dict[str, Any], prompt: str,
                      reply: str, outcome: str, input_tokens: int, output_tokens: int, reasoning_tokens: int,
@@ -102,6 +135,6 @@ class CallLog:
                        verdicts: Sequence[Any]) -> Dict[str, Any]:
         return self._append({
             "kind": "checker", "task_id": task_id, "answer_sha256": _sha256(answer_text),
-            "rubric_sha256": _sha256(_canonical(rubric)), "checker_sha256": _sha256(CHECKER_SOURCE.read_bytes()),
+            "rubric_sha256": _sha256(_canonical(rubric)), "checker_sha256": _checker_sha256(),
             "verdicts": [asdict(v) for v in verdicts], "input_tokens": 0, "output_tokens": 0, "cost_usd": 0,
         })

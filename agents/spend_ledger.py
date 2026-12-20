@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 import tempfile
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Union
@@ -31,6 +32,7 @@ class SpendLedger:
     def __init__(self, path: Optional[Union[str, Path]] = None) -> None:
         self.path = Path(path) if path is not None else default_ledger_path()
         self._lock_path = self.path.with_name(self.path.name + ".lock")
+        self._thread_lock = threading.Lock()
 
     def _empty(self) -> Dict[str, Any]:
         return {"version": 1, "providers": {}}
@@ -43,13 +45,14 @@ class SpendLedger:
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock_path.open("a") as lock_fh:
-            fcntl.flock(lock_fh, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+        with self._thread_lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock_path.open("a") as lock_fh:
+                fcntl.flock(lock_fh, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_fh, fcntl.LOCK_UN)
 
     def _write_atomic(self, data: Dict[str, Any]) -> None:
         fd, tmp_name = tempfile.mkstemp(prefix=".ledger.", suffix=".tmp", dir=str(self.path.parent))

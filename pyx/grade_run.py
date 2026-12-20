@@ -12,6 +12,8 @@ the run, since the replay did not walk the path the live run walked.
 from __future__ import annotations
 
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple, Union
@@ -27,6 +29,7 @@ from pyx.rubric import load_rubric
 
 META_MODEL = "muse-spark-1.3-contributor"
 Answers = Sequence[Tuple[str, str]]  # (task_id, answer_text)
+DEFAULT_MAX_WORKERS = max(1, int(os.getenv('PYX_MAX_WORKERS', '8')))
 
 
 class ReplayMismatchError(RuntimeError):
@@ -38,10 +41,23 @@ def current_checker_sha256() -> str:
 
 
 def grade_live(answers: Answers, run_id: str, log_path: Union[str, Path], meta: Optional[Any] = None,
-               baseten: Optional[Any] = None) -> List[GradeReport]:
+               baseten: Optional[Any] = None, max_workers: int = 1,
+               answer_workers: int = 1) -> List[GradeReport]:
     log = CallLog(log_path, run_id)
     meta = meta if meta is not None else MetaModelClient()
     baseten = baseten if baseten is not None else BasetenClient()
+    if answer_workers > 1 and len(answers) > 1:
+        prepared = []
+        for task_id, text in answers:
+            rubric = load_rubric(task_id, role="checker")
+            held_out = rubric.get("split") != "training"
+            log.append_checker(task_id, text, rubric, check_answer(text, rubric))
+            a = RecordingClient(meta, log, judge="A", model=META_MODEL, endpoint="responses", held_out=held_out)
+            b = RecordingClient(baseten, log, judge="B", model=BASETEN_MODEL, endpoint="chat_completions",
+                                held_out=held_out)
+            prepared.append((task_id, text, a, b))
+        with ThreadPoolExecutor(max_workers=min(answer_workers, len(prepared))) as pool:
+            return list(pool.map(lambda item: grade_answer(item[1], item[0], item[2], item[3], max_workers=max_workers), prepared))
     reports = []
     for task_id, text in answers:
         rubric = load_rubric(task_id, role="checker")
@@ -50,7 +66,7 @@ def grade_live(answers: Answers, run_id: str, log_path: Union[str, Path], meta: 
         a = RecordingClient(meta, log, judge="A", model=META_MODEL, endpoint="responses", held_out=held_out)
         b = RecordingClient(baseten, log, judge="B", model=BASETEN_MODEL, endpoint="chat_completions",
                             held_out=held_out)
-        reports.append(grade_answer(text, task_id, a, b))
+        reports.append(grade_answer(text, task_id, a, b, max_workers=max_workers))
     return reports
 
 

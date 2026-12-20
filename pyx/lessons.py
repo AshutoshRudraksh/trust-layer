@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import List, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
-from pyx.call_log import TornLogError, _canonical, _sha256
+from pyx.call_log import TornLogError, _canonical, _sha256, _stat_sig
 
 STATUSES = frozenset({"candidate", "rejected", "earned"})
 SOURCE_KINDS = frozenset({"graded_failure", "document_text"})
@@ -83,6 +84,10 @@ class Candidate:
 class CandidateStore:
     def __init__(self, path: Union[str, Path]) -> None:
         self.path = Path(path)
+        self._lock = threading.Lock()
+        self._stat_sig: Optional[Tuple[int, int]] = None
+        self._items: Optional[List[Candidate]] = None
+        self._by_id: Optional[Dict[str, Candidate]] = None
 
     def read(self) -> List[Candidate]:
         if not self.path.exists():
@@ -97,15 +102,30 @@ class CandidateStore:
             out.append(Candidate(Lesson(**d["lesson"]), Provenance(**p)))
         return out
 
+    def _sync_locked(self) -> None:
+        sig = _stat_sig(self.path)
+        if self._items is not None and sig == self._stat_sig:
+            return
+        items = [] if sig is None else self.read()
+        self._items = items
+        self._by_id = {c.lesson.lesson_id: c for c in items}
+        self._stat_sig = sig
+
     def append(self, candidate: Candidate) -> bool:
-        for old in self.read():
-            if old.lesson.lesson_id == candidate.lesson.lesson_id:
+        with self._lock:
+            self._sync_locked()
+            assert self._by_id is not None and self._items is not None
+            old = self._by_id.get(candidate.lesson.lesson_id)
+            if old is not None:
                 if old == candidate:
                     return False
                 raise LessonError(f"conflict: {candidate.lesson.lesson_id} is already stored with other fields")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(candidate.to_json() + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        return True
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(candidate.to_json() + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._items.append(candidate)
+            self._by_id[candidate.lesson.lesson_id] = candidate
+            self._stat_sig = _stat_sig(self.path)
+            return True

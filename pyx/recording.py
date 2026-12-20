@@ -31,7 +31,12 @@ class RecordingClient:
 
     def _reasoning_tokens(self) -> int:
         tracer = getattr(self._inner, "tracer", None)
-        spans = tracer.list_spans() if tracer is not None else []
+        if tracer is None:
+            return 0
+        last = tracer.last_span() if hasattr(tracer, "last_span") else None
+        if last is not None:
+            return int(last.attributes.get("reasoning_tokens") or 0)
+        spans = tracer.list_spans()
         return int(spans[-1].attributes.get("reasoning_tokens") or 0) if spans else 0
 
     def _call(self, method: str, prompt: str, **kwargs: Any) -> Any:

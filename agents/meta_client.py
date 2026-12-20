@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -152,6 +153,30 @@ class MetaModelClient:
         self.timeout_s = timeout_s
         self._transport = transport
         self._sleep = sleep
+        self._http_client: Optional[httpx.Client] = None
+        self._http_lock = threading.Lock()
+        self._spend_lock = threading.Lock()
+
+    def _get_http_client(self) -> httpx.Client:
+        with self._http_lock:
+            if self._http_client is None or self._http_client.is_closed:
+                limits = httpx.Limits(max_connections=32, max_keepalive_connections=16)
+                self._http_client = httpx.Client(
+                    timeout=self.timeout_s, transport=self._transport, limits=limits
+                )
+            return self._http_client
+
+    def _close_http_client(self) -> None:
+        with self._http_lock:
+            if self._http_client is not None and not self._http_client.is_closed:
+                self._http_client.close()
+                self._http_client = None
+
+    def __enter__(self) -> "MetaModelClient":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._close_http_client()
 
     def estimate_cost_usd(
         self,
@@ -286,11 +311,11 @@ class MetaModelClient:
             if temperature is not None:
                 request_body["temperature"] = temperature
 
-            with httpx.Client(timeout=self.timeout_s, transport=self._transport) as client:
-                resp = post_with_backoff(
-                    client, full_endpoint, headers=headers, json=request_body, sleep=self._sleep
-                )
-                data = resp.json()
+            client = self._get_http_client()
+            resp = post_with_backoff(
+                client, full_endpoint, headers=headers, json=request_body, sleep=self._sleep
+            )
+            data = resp.json()
 
             usage = data.get("usage", {})
             in_tok = _first_count(usage, ("input_tokens", "prompt_tokens"), estimated_input_tokens)
@@ -300,8 +325,9 @@ class MetaModelClient:
             # anything else; the guard before the next call enforces the cap.
             response_id = str(data.get("id") or "")
             call_id = f"{response_id}:{uuid.uuid4().hex}" if response_id else uuid.uuid4().hex
-            self.ledger.record(LEDGER_PROVIDER, call_id, actual_cost)
-            self.cumulative_spend_usd = round(self.cumulative_spend_usd + actual_cost, 8)
+            with self._spend_lock:
+                self.ledger.record(LEDGER_PROVIDER, call_id, actual_cost)
+                self.cumulative_spend_usd = round(self.cumulative_spend_usd + actual_cost, 8)
 
             output_text = _extract_output_text(data)
             reasoning_tokens = int((usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)
