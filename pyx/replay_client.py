@@ -11,8 +11,10 @@ never imports the real client classes and never reads the environment.
 from __future__ import annotations
 
 import hashlib
+import threading
+from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Deque, Dict, List
 
 from agents.http_retry import RateLimitedError
 from agents.meta_client import EmptyReplyError
@@ -44,6 +46,13 @@ class ReplayClient:
         self.model = self._lines[0]["model"] if self._lines else ""
         self.endpoint = self._lines[0]["endpoint"] if self._lines else ""
         self._served: set = set()
+        self._lock = threading.Lock()
+        self._by_key: Dict[str, Deque[int]] = defaultdict(deque)
+        self._last_by_key: Dict[str, int] = {}
+        for i, line in enumerate(self._lines):
+            k = line["key"]
+            self._by_key[k].append(i)
+            self._last_by_key[k] = i
 
     def _deliver(self, line: Dict[str, Any]) -> ReplayResponse:
         if line["outcome"] == "error":
@@ -54,18 +63,20 @@ class ReplayClient:
 
     def _serve(self, prompt: str, params: Dict[str, Any]) -> ReplayResponse:
         key = replay_key(self.judge, self.model, self.endpoint, prompt, params)
-        for i, line in enumerate(self._lines):
-            if i not in self._served and line["key"] == key:
-                self._served.add(i)
-                return self._deliver(line)
-        if self.fallback:
-            for line in reversed(self._lines):
-                if line["key"] == key:
-                    self.fallback_serves += 1
-                    return self._deliver(line)
-        raise ReplayMissError(
-            f"no unused log entry for judge {self.judge}, model {self.model}, key {key[:12]}, "
-            f"prompt_sha256 {hashlib.sha256(prompt.encode('utf-8')).hexdigest()[:12]}")
+        with self._lock:
+            queue = self._by_key.get(key)
+            if queue:
+                idx = queue.popleft()
+                self._served.add(idx)
+                line = self._lines[idx]
+            elif self.fallback and key in self._last_by_key:
+                self.fallback_serves += 1
+                line = self._lines[self._last_by_key[key]]
+            else:
+                raise ReplayMissError(
+                    f"no unused log entry for judge {self.judge}, model {self.model}, key {key[:12]}, "
+                    f"prompt_sha256 {hashlib.sha256(prompt.encode('utf-8')).hexdigest()[:12]}")
+        return self._deliver(line)
 
     def respond(self, prompt: str, **params: Any) -> ReplayResponse:
         return self._serve(prompt, params)
@@ -74,4 +85,5 @@ class ReplayClient:
         return self._serve(prompt, params)
 
     def unused(self) -> List[Dict[str, Any]]:
-        return [l for i, l in enumerate(self._lines) if i not in self._served]
+        with self._lock:
+            return [l for i, l in enumerate(self._lines) if i not in self._served]

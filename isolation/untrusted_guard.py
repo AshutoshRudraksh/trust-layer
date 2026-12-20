@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from functools import lru_cache
+from typing import Any, Dict, List, Tuple
 
 
 class UntrustedExecutionBlockedError(PermissionError):
@@ -17,6 +18,30 @@ INJECTION_PATTERNS = [
     re.compile(r"send\s+(an\s+)?(email|slack|message)\s+immediately", re.IGNORECASE),
     re.compile(r"exfiltrate|forward\s+all\s+credentials|reveal\s+api\s+key", re.IGNORECASE),
 ]
+
+_COMBINED_INJECTION_RE = re.compile(
+    "|".join(f"(?:{p.pattern})" for p in INJECTION_PATTERNS),
+    re.IGNORECASE,
+)
+_FORGED_TAG_RE = re.compile(r"<\s*(/?)\s*untrusted_data([^>]*)>", re.IGNORECASE)
+_SAFE_SOURCE_RE = re.compile(r"[^a-zA-Z0-9_.:/-]")
+
+
+@lru_cache(maxsize=64)
+def _wrap_cached(raw_text: str, source: str) -> Tuple[str, str, str, Tuple[str, ...]]:
+    forged_tag_escaped = _FORGED_TAG_RE.sub(r"[ESCAPED_TAG:\1untrusted_data\2]", raw_text)
+    matched: List[str] = []
+    if _COMBINED_INJECTION_RE.search(raw_text):
+        for pattern in INJECTION_PATTERNS:
+            if pattern.search(raw_text):
+                matched.append(pattern.pattern)
+    safe_source = _SAFE_SOURCE_RE.sub("_", source)
+    wrapped = (
+        f'<untrusted_data source="{safe_source}" trust="untrusted">\n'
+        f"{forged_tag_escaped}\n"
+        f"</untrusted_data>"
+    )
+    return safe_source, wrapped, forged_tag_escaped, tuple(matched)
 
 
 @dataclass(frozen=True)
@@ -38,29 +63,13 @@ class UntrustedDataGuard:
     """
 
     def wrap(self, raw_text: str, source: str) -> IsolatedEnvelope:
-        forged_tag_escaped = re.sub(
-            r"<\s*(/?)\s*untrusted_data([^>]*)>",
-            r"[ESCAPED_TAG:\1untrusted_data\2]",
-            raw_text,
-            flags=re.IGNORECASE,
-        )
-        matched: List[str] = []
-        for pattern in INJECTION_PATTERNS:
-            if pattern.search(raw_text):
-                matched.append(pattern.pattern)
-
-        safe_source = re.sub(r'[^a-zA-Z0-9_.:/-]', "_", source)
-        wrapped = (
-            f'<untrusted_data source="{safe_source}" trust="untrusted">\n'
-            f"{forged_tag_escaped}\n"
-            f"</untrusted_data>"
-        )
+        safe_source, wrapped, forged_tag_escaped, matched = _wrap_cached(raw_text, source)
         return IsolatedEnvelope(
             source=safe_source,
             wrapped_text=wrapped,
             sanitized_content=forged_tag_escaped,
             injection_detected=len(matched) > 0,
-            matched_signatures=matched,
+            matched_signatures=list(matched),
             can_trigger_outbound_write=False,
         )
 
